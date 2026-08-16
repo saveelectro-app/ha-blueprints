@@ -79,8 +79,12 @@ blueprint:
     price_threshold:
       name: Price ceiling (price-ceiling mode)
       description: >-
-        Charges any time the price is at or below this value, in the same
-        currency/unit as your sensor (e.g. EUR/kWh).
+        Charges any time the price is at or below this value. IMPORTANT:
+        enter this in your own sensor's currency and scale -- do not
+        assume EUR/kWh. Norway, Sweden, and Denmark price in NOK/SEK/DKK,
+        which are numerically very different from EUR. Check your
+        sensor's current value first if you're unsure what a reasonable
+        number looks like for your area.
       default: 0.10
       selector:
         number:
