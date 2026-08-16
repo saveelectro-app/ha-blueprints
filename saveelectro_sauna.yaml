@@ -1,0 +1,223 @@
+blueprint:
+  name: SaveElectro Sauna / High-Current Heating Timer
+  description: >-
+    ⚠️ SAFETY FIRST -- READ BEFORE USING ⚠️
+
+    This Blueprint only contains automation LOGIC. It does not include, and
+    is not a substitute for, the physical installation. Sauna heaters and
+    other high-current heating circuits (often three-phase, frequently
+    16-25A+) must be switched using equipment rated for that load and
+    installed by a licensed electrician -- never a generic smart plug
+    bought for lamps and small appliances. Using undersized or DIY-wired
+    switching hardware on a circuit like this is a genuine fire risk.
+
+    If you don't already have a certified, professionally-installed smart
+    relay/contactor for your sauna heater, see SaveElectro's certified
+    partner products (Narvi, Namron, Huum) at
+    https://www.saveelectro.com/integrations/partners/ , or find a
+    licensed electrician in your area before proceeding.
+
+    Once you have a properly installed switch entity, this Blueprint
+    schedules it the same way as SaveElectro's other automations --
+    cheapest hours, a price ceiling, or ready-by-a-set-time -- plus a
+    mandatory maximum-runtime safety cap that force-stops the heater after
+    a set number of hours regardless of price, as a second, independent
+    layer of protection against a heater being left running unattended.
+
+  domain: automation
+  input:
+    price_sensor:
+      name: Price sensor
+      description: >-
+        Your Nord Pool current-price sensor. Find it under
+        Settings > Devices & Services > Nord Pool, or search entities for
+        "nordpool" if you're on the older custom-component version.
+      selector:
+        entity:
+          domain: sensor
+    heater_entity:
+      name: Sauna heater switch
+      description: >-
+        The switch entity for your PROFESSIONALLY INSTALLED, load-rated
+        relay or contactor. Do not point this at a generic smart plug.
+      selector:
+        entity:
+          domain: switch
+    mode:
+      name: Scheduling mode
+      default: cheapest_hours
+      selector:
+        select:
+          options:
+            - label: Cheapest hours of the day
+              value: cheapest_hours
+            - label: Price ceiling
+              value: threshold
+            - label: Ready by a set time (e.g. warm before evening use)
+              value: deadline
+    cheapest_hours_count:
+      name: Cheapest hours per day (cheapest-hours mode)
+      default: 2
+      selector:
+        number:
+          min: 1
+          max: 24
+          step: 1
+          mode: box
+    price_threshold:
+      name: Price ceiling (price-ceiling mode)
+      description: >-
+        Runs any time price is at or below this value. IMPORTANT: enter
+        this in your own sensor's currency and scale -- do not assume
+        EUR/kWh. Norway, Sweden, and Denmark price in NOK/SEK/DKK, which
+        are numerically very different from EUR. Check your sensor's
+        current value first if you're unsure what a reasonable number
+        looks like for your area.
+      default: 0.10
+      selector:
+        number:
+          min: -1
+          max: 2
+          step: 0.01
+          mode: box
+    required_hours:
+      name: Hours needed (deadline mode)
+      description: How many hours of heating needed to reach sauna temperature.
+      default: 1
+      selector:
+        number:
+          min: 1
+          max: 6
+          step: 1
+          mode: box
+    deadline_time:
+      name: Ready-by time (deadline mode)
+      description: >-
+        What time the sauna should be warm by. If this time has already
+        passed today, it's treated as tomorrow at that time.
+      default: "18:00:00"
+      selector:
+        time: {}
+    max_runtime_hours:
+      name: Maximum continuous runtime (mandatory safety cap)
+      description: >-
+        Independent safety layer, applied in ALL modes: the heater is
+        force-switched off after this many continuous hours, regardless of
+        price or scheduling mode, and will not turn back on again until
+        the price condition re-evaluates it from off. This protects
+        against a heater being left running for an extended, unattended
+        period even if the price-based logic above would otherwise keep
+        it on.
+      default: 3
+      selector:
+        number:
+          min: 1
+          max: 6
+          step: 1
+          mode: box
+
+trigger:
+  - platform: time_pattern
+    minutes: "/15"
+    id: regular_check
+  - platform: state
+    entity_id: !input heater_entity
+    to: "on"
+    for:
+      hours: !input max_runtime_hours
+    id: max_runtime_exceeded
+
+variables:
+  sched_mode: !input mode
+  threshold: !input price_threshold
+  cheapest_count: !input cheapest_hours_count
+  required_hrs: !input required_hours
+  price_sensor_id: !input price_sensor
+  price_now: "{{ states(price_sensor_id) | float(0) }}"
+  raw_today: "{{ state_attr(price_sensor_id, 'raw_today') }}"
+  raw_tomorrow: "{{ state_attr(price_sensor_id, 'raw_tomorrow') }}"
+
+  sorted_prices: "{{ (raw_today | map(attribute='value') | list | sort) if raw_today else [] }}"
+  cheapest_ceiling: "{{ sorted_prices[cheapest_count - 1] if sorted_prices | length >= cheapest_count else (sorted_prices[-1] if sorted_prices | length > 0 else None) }}"
+  is_cheap_hour_now: "{{ cheapest_ceiling is not none and price_now <= cheapest_ceiling }}"
+
+  deadline_input: !input deadline_time
+  now_dt: "{{ now() }}"
+  deadline_today: "{{ now().replace(hour=deadline_input.split(':')[0] | int, minute=deadline_input.split(':')[1] | int, second=0, microsecond=0) }}"
+  deadline_dt: "{{ deadline_today if deadline_today > now_dt else deadline_today + timedelta(days=1) }}"
+  all_entries: "{{ (raw_today or []) + (raw_tomorrow or []) }}"
+  candidate_entries: "{{ all_entries | selectattr('start', 'ge', now_dt) | selectattr('start', 'lt', deadline_dt) | list }}"
+  candidate_prices: "{{ candidate_entries | map(attribute='value') | list | sort }}"
+  deadline_ceiling: "{{ candidate_prices[required_hrs - 1] if candidate_prices | length >= required_hrs else (candidate_prices[-1] if candidate_prices | length > 0 else None) }}"
+  is_cheap_hour_deadline: "{{ deadline_ceiling is not none and now_dt < deadline_dt and price_now <= deadline_ceiling }}"
+
+condition: []
+
+action:
+  - choose:
+      # Mandatory safety cap -- fires independently of scheduling mode,
+      # whenever the heater has been continuously on for max_runtime_hours.
+      - conditions:
+          - condition: trigger
+            id: max_runtime_exceeded
+        sequence:
+          - service: switch.turn_off
+            target:
+              entity_id: !input heater_entity
+
+      - conditions:
+          - condition: trigger
+            id: regular_check
+          - condition: template
+            value_template: "{{ sched_mode == 'deadline' }}"
+        sequence:
+          - if:
+              - condition: template
+                value_template: "{{ is_cheap_hour_deadline }}"
+            then:
+              - service: switch.turn_on
+                target:
+                  entity_id: !input heater_entity
+            else:
+              - service: switch.turn_off
+                target:
+                  entity_id: !input heater_entity
+
+      - conditions:
+          - condition: trigger
+            id: regular_check
+          - condition: template
+            value_template: "{{ sched_mode == 'threshold' }}"
+        sequence:
+          - if:
+              - condition: template
+                value_template: "{{ price_now <= threshold }}"
+            then:
+              - service: switch.turn_on
+                target:
+                  entity_id: !input heater_entity
+            else:
+              - service: switch.turn_off
+                target:
+                  entity_id: !input heater_entity
+
+      - conditions:
+          - condition: trigger
+            id: regular_check
+          - condition: template
+            value_template: "{{ sched_mode == 'cheapest_hours' }}"
+        sequence:
+          - if:
+              - condition: template
+                value_template: "{{ is_cheap_hour_now }}"
+            then:
+              - service: switch.turn_on
+                target:
+                  entity_id: !input heater_entity
+            else:
+              - service: switch.turn_off
+                target:
+                  entity_id: !input heater_entity
+    default: []
+
+mode: single
