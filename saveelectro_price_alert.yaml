@@ -1,0 +1,74 @@
+blueprint:
+  name: SaveElectro Price Alert
+  description: >-
+    Get notified when your electricity price crosses a threshold you choose
+    -- a heads-up that it's cheap (good time to run things) or expensive
+    (good time to hold off). Built on Home Assistant's native Nord Pool
+    integration -- no SaveElectro account required.
+  domain: automation
+  input:
+    price_sensor:
+      name: Price sensor
+      description: >-
+        Your Nord Pool current-price sensor. Find it under
+        Settings > Devices & Services > Nord Pool, or search entities for
+        "nordpool" if you're on the older custom-component version.
+      selector:
+        entity:
+          domain: sensor
+    threshold_price:
+      name: Alert threshold
+      description: >-
+        The price value to alert on, in the same currency/unit as your
+        sensor (e.g. EUR/kWh). Check your sensor's current value first if
+        you're not sure what a "cheap" or "expensive" number looks like
+        for your area.
+      default: 0.10
+      selector:
+        number:
+          min: -1
+          max: 2
+          step: 0.01
+          mode: box
+    direction:
+      name: Alert when price goes...
+      selector:
+        select:
+          options:
+            - label: Below threshold (cheap -- good time to run things)
+              value: below
+            - label: Above threshold (expensive -- good time to hold off)
+              value: above
+      default: below
+    notify_action:
+      name: What should happen
+      description: >-
+        A mobile notification, a script, a light flashing -- whatever you'd
+        like to happen when the alert fires. Use the "+ Add action" button
+        below and pick a notify action if you just want a phone
+        notification.
+      selector:
+        action: {}
+
+variables:
+  direction: !input direction
+
+trigger:
+  - platform: numeric_state
+    entity_id: !input price_sensor
+    below: !input threshold_price
+    id: below
+  - platform: numeric_state
+    entity_id: !input price_sensor
+    above: !input threshold_price
+    id: above
+
+condition:
+  - condition: template
+    value_template: "{{ trigger.id == direction }}"
+
+action:
+  - choose: []
+    default: !input notify_action
+
+mode: single
