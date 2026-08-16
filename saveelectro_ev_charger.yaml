@@ -1,0 +1,237 @@
+blueprint:
+  name: SaveElectro EV Charger Scheduling
+  description: >-
+    Charge your EV automatically during the cheapest hours -- pick your own
+    price ceiling, let Home Assistant find the N cheapest hours, or set a
+    "must be ready by" deadline and let it find the cheapest hours before
+    then. Works with a smart plug on a portable/standard charger, or a
+    dedicated wallbox's own charging-enable switch (Easee, Zaptec,
+    go-eCharger, and similar integrations all expose one) -- Home Assistant
+    only needs an on/off switch entity either way. Built on Home
+    Assistant's native Nord Pool integration -- no SaveElectro account
+    required.
+  domain: automation
+  input:
+    price_sensor:
+      name: Price sensor
+      description: >-
+        Your Nord Pool current-price sensor. Find it under
+        Settings > Devices & Services > Nord Pool, or search entities for
+        "nordpool" if you're on the older custom-component version.
+      selector:
+        entity:
+          domain: sensor
+    charger_entity:
+      name: Charger switch
+      description: >-
+        The switch controlling charging -- a smart plug your portable
+        charger is plugged into, or your wallbox's own "charging enabled"
+        switch entity if it has a native HA integration.
+      selector:
+        entity:
+          domain: switch
+    mode:
+      name: Scheduling mode
+      description: >-
+        "Cheapest hours" and "Price ceiling" work the same way as the
+        water heater Blueprint. "Charge by deadline" is the EV-specific
+        one: tell it how many hours of charging you need and by when, and
+        it finds the cheapest hours in that window automatically -- useful
+        when you need the car ready for a commute rather than just
+        charged "at some point today."
+      default: deadline
+      selector:
+        select:
+          options:
+            - label: Charge by deadline (e.g. ready for the morning commute)
+              value: deadline
+            - label: Cheapest hours of the day
+              value: cheapest_hours
+            - label: Price ceiling
+              value: threshold
+    required_hours:
+      name: Hours needed (deadline mode)
+      description: How many hours of charging your car needs to reach a full/target charge.
+      default: 4
+      selector:
+        number:
+          min: 1
+          max: 24
+          step: 1
+          mode: box
+    deadline_time:
+      name: Ready-by time (deadline mode)
+      description: >-
+        What time the car needs to be done charging. If this time has
+        already passed today, it's treated as tomorrow at that time.
+      default: "07:00:00"
+      selector:
+        time: {}
+    cheapest_hours_count:
+      name: Cheapest hours per day (cheapest-hours mode)
+      default: 6
+      selector:
+        number:
+          min: 1
+          max: 24
+          step: 1
+          mode: box
+    price_threshold:
+      name: Price ceiling (price-ceiling mode)
+      description: >-
+        Charges any time the price is at or below this value, in the same
+        currency/unit as your sensor (e.g. EUR/kWh).
+      default: 0.10
+      selector:
+        number:
+          min: -1
+          max: 2
+          step: 0.01
+          mode: box
+    minimum_daily_hours:
+      name: Minimum guaranteed hours per day (cheapest-hours / price-ceiling modes only)
+      description: >-
+        Safety net for the two non-deadline modes: if the charger hasn't
+        run for at least this many hours by the fallback check time below,
+        it's forced on for the rest of the day regardless of price. Not
+        used in deadline mode, since the deadline itself already
+        guarantees enough hours are scheduled.
+      default: 2
+      selector:
+        number:
+          min: 0
+          max: 24
+          step: 1
+          mode: box
+    fallback_check_time:
+      name: Fallback check time (cheapest-hours / price-ceiling modes only)
+      default: "20:00:00"
+      selector:
+        time: {}
+    daily_runtime_sensor:
+      name: Today's charger runtime sensor (helper, cheapest-hours / price-ceiling modes only)
+      description: >-
+        A History Stats helper tracking how many hours the charger switch
+        above has been "on" today. Create one under Settings > Devices &
+        Services > Helpers > + Create Helper > History Stats -- set Entity
+        to your charger switch, State to "on", Type to "Time", Duration to
+        1 day. Only read when using the safety fallback -- if you're only
+        using deadline mode, you can point this at any sensor, it won't be
+        used.
+      selector:
+        entity:
+          domain: sensor
+
+trigger:
+  - platform: time_pattern
+    minutes: "/15"
+    id: regular_check
+  - platform: time
+    at: !input fallback_check_time
+    id: fallback_check
+
+variables:
+  sched_mode: !input mode
+  threshold: !input price_threshold
+  cheapest_count: !input cheapest_hours_count
+  min_hours: !input minimum_daily_hours
+  runtime_sensor: !input daily_runtime_sensor
+  required_hrs: !input required_hours
+  price_sensor_id: !input price_sensor
+  price_now: "{{ states(price_sensor_id) | float(0) }}"
+  raw_today: "{{ state_attr(price_sensor_id, 'raw_today') }}"
+  raw_tomorrow: "{{ state_attr(price_sensor_id, 'raw_tomorrow') }}"
+
+  # -- Cheapest-hours / price-ceiling shared calc --
+  sorted_prices: "{{ (raw_today | map(attribute='value') | list | sort) if raw_today else [] }}"
+  cheapest_ceiling: "{{ sorted_prices[cheapest_count - 1] if sorted_prices | length >= cheapest_count else (sorted_prices[-1] if sorted_prices | length > 0 else None) }}"
+  is_cheap_hour_now: "{{ cheapest_ceiling is not none and price_now <= cheapest_ceiling }}"
+  runtime_today_hours: "{{ states(runtime_sensor) | float(0) }}"
+  minimum_met: "{{ runtime_today_hours >= min_hours }}"
+
+  # -- Deadline-mode calc --
+  deadline_input: !input deadline_time
+  now_dt: "{{ now() }}"
+  deadline_today: "{{ now().replace(hour=deadline_input.split(':')[0] | int, minute=deadline_input.split(':')[1] | int, second=0, microsecond=0) }}"
+  deadline_dt: "{{ deadline_today if deadline_today > now_dt else deadline_today + timedelta(days=1) }}"
+  all_entries: "{{ (raw_today or []) + (raw_tomorrow or []) }}"
+  candidate_entries: "{{ all_entries | selectattr('start', 'ge', now_dt) | selectattr('start', 'lt', deadline_dt) | list }}"
+  candidate_prices: "{{ candidate_entries | map(attribute='value') | list | sort }}"
+  deadline_ceiling: "{{ candidate_prices[required_hrs - 1] if candidate_prices | length >= required_hrs else (candidate_prices[-1] if candidate_prices | length > 0 else None) }}"
+  is_cheap_hour_deadline: "{{ deadline_ceiling is not none and now_dt < deadline_dt and price_now <= deadline_ceiling }}"
+
+condition: []
+
+action:
+  - choose:
+      # Fallback branch -- only for cheapest_hours / threshold modes, only
+      # on the fallback_check trigger, only if today's minimum isn't met.
+      - conditions:
+          - condition: trigger
+            id: fallback_check
+          - condition: template
+            value_template: "{{ sched_mode in ['cheapest_hours', 'threshold'] and not minimum_met }}"
+        sequence:
+          - service: switch.turn_on
+            target:
+              entity_id: !input charger_entity
+
+      # Deadline mode -- evaluated every 15 minutes
+      - conditions:
+          - condition: trigger
+            id: regular_check
+          - condition: template
+            value_template: "{{ sched_mode == 'deadline' }}"
+        sequence:
+          - if:
+              - condition: template
+                value_template: "{{ is_cheap_hour_deadline }}"
+            then:
+              - service: switch.turn_on
+                target:
+                  entity_id: !input charger_entity
+            else:
+              - service: switch.turn_off
+                target:
+                  entity_id: !input charger_entity
+
+      # Price-ceiling mode -- evaluated every 15 minutes
+      - conditions:
+          - condition: trigger
+            id: regular_check
+          - condition: template
+            value_template: "{{ sched_mode == 'threshold' }}"
+        sequence:
+          - if:
+              - condition: template
+                value_template: "{{ price_now <= threshold }}"
+            then:
+              - service: switch.turn_on
+                target:
+                  entity_id: !input charger_entity
+            else:
+              - service: switch.turn_off
+                target:
+                  entity_id: !input charger_entity
+
+      # Cheapest-hours mode -- evaluated every 15 minutes
+      - conditions:
+          - condition: trigger
+            id: regular_check
+          - condition: template
+            value_template: "{{ sched_mode == 'cheapest_hours' }}"
+        sequence:
+          - if:
+              - condition: template
+                value_template: "{{ is_cheap_hour_now }}"
+            then:
+              - service: switch.turn_on
+                target:
+                  entity_id: !input charger_entity
+            else:
+              - service: switch.turn_off
+                target:
+                  entity_id: !input charger_entity
+    default: []
+
+mode: single
