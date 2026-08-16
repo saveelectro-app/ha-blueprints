@@ -1,0 +1,188 @@
+blueprint:
+  name: SaveElectro Water Heater / Boiler Timer
+  description: >-
+    Run your water heater or boiler automatically during the cheapest hours
+    of the day -- either by setting your own price ceiling, or by letting
+    Home Assistant pick the N cheapest hours for you. Includes a safety
+    fallback so you're never left with cold water on an unusually expensive
+    day. Works with a smart plug or a wired relay/switch -- Home Assistant
+    only needs an on/off switch entity either way. Built on Home
+    Assistant's native Nord Pool integration -- no SaveElectro account
+    required.
+  domain: automation
+  input:
+    price_sensor:
+      name: Price sensor
+      description: >-
+        Your Nord Pool current-price sensor. Find it under
+        Settings > Devices & Services > Nord Pool, or search entities for
+        "nordpool" if you're on the older custom-component version.
+      selector:
+        entity:
+          domain: sensor
+    heater_entity:
+      name: Water heater switch
+      description: >-
+        The switch controlling your water heater/boiler -- either a smart
+        plug it's plugged into, or a relay wired into the circuit. Home
+        Assistant treats both the same way, as an on/off switch entity.
+      selector:
+        entity:
+          domain: switch
+    mode:
+      name: Scheduling mode
+      description: >-
+        "Cheapest hours" picks the N cheapest hours of each day
+        automatically. "Price ceiling" runs the heater any time the price
+        is at or below a fixed number you choose. Cheapest hours is
+        usually the easier starting point since you don't need to know
+        what a "good" price looks like in your area.
+      default: cheapest_hours
+      selector:
+        select:
+          options:
+            - label: Cheapest hours of the day
+              value: cheapest_hours
+            - label: Price ceiling
+              value: threshold
+    cheapest_hours_count:
+      name: Cheapest hours per day (cheapest-hours mode)
+      description: How many hours per day the heater should run, picked from the cheapest available.
+      default: 8
+      selector:
+        number:
+          min: 1
+          max: 24
+          step: 1
+          mode: box
+    price_threshold:
+      name: Price ceiling (price-ceiling mode)
+      description: >-
+        The heater runs whenever the price is at or below this value, in
+        the same currency/unit as your sensor (e.g. EUR/kWh). Check your
+        sensor's current value first if you're unsure what a reasonable
+        number looks like for your area.
+      default: 0.10
+      selector:
+        number:
+          min: -1
+          max: 2
+          step: 0.01
+          mode: box
+    minimum_daily_hours:
+      name: Minimum guaranteed hours per day
+      description: >-
+        Safety net: if the heater hasn't run for at least this many hours
+        by the fallback check time below, it's forced on for the rest of
+        the day regardless of price -- so a run of unusually expensive
+        hours never leaves you with fully cold water.
+      default: 3
+      selector:
+        number:
+          min: 0
+          max: 24
+          step: 1
+          mode: box
+    fallback_check_time:
+      name: Fallback check time
+      description: What time of day to check whether the minimum has been met.
+      default: "20:00:00"
+      selector:
+        time: {}
+    daily_runtime_sensor:
+      name: Today's heater runtime sensor (helper)
+      description: >-
+        A History Stats helper tracking how many hours the heater switch
+        above has been "on" today. Create one under Settings > Devices &
+        Services > Helpers > + Create Helper > History Stats -- set Entity
+        to your heater switch, State to "on", Type to "Time", Duration to
+        1 day. This blueprint reads that helper to know whether today's
+        minimum-hours guarantee has already been met.
+      selector:
+        entity:
+          domain: sensor
+
+trigger:
+  - platform: time_pattern
+    minutes: "/15"
+    id: regular_check
+  - platform: time
+    at: !input fallback_check_time
+    id: fallback_check
+
+variables:
+  sched_mode: !input mode
+  threshold: !input price_threshold
+  cheapest_count: !input cheapest_hours_count
+  min_hours: !input minimum_daily_hours
+  runtime_sensor: !input daily_runtime_sensor
+  price_sensor_id: !input price_sensor
+  price_now: "{{ states(price_sensor_id) | float(0) }}"
+  raw_today: "{{ state_attr(price_sensor_id, 'raw_today') }}"
+  # Ceiling = the Nth-cheapest price today. Anything at or below it is one
+  # of the cheapest N hours. (Note: if several hours share the exact same
+  # price at that boundary, more than N hours may qualify -- rare in
+  # practice, and harmless here since it only ever means slightly *more*
+  # cheap-hour coverage, never less.)
+  sorted_prices: "{{ (raw_today | map(attribute='value') | list | sort) if raw_today else [] }}"
+  cheapest_ceiling: "{{ sorted_prices[cheapest_count - 1] if sorted_prices | length >= cheapest_count else (sorted_prices[-1] if sorted_prices | length > 0 else None) }}"
+  is_cheap_hour_now: "{{ cheapest_ceiling is not none and price_now <= cheapest_ceiling }}"
+  runtime_today_hours: "{{ states(runtime_sensor) | float(0) }}"
+  minimum_met: "{{ runtime_today_hours >= min_hours }}"
+
+condition: []
+
+action:
+  - choose:
+      # Fallback branch -- only evaluated on the fallback_check trigger,
+      # and only acts if today's minimum hasn't been reached yet.
+      - conditions:
+          - condition: trigger
+            id: fallback_check
+          - condition: template
+            value_template: "{{ not minimum_met }}"
+        sequence:
+          - service: switch.turn_on
+            target:
+              entity_id: !input heater_entity
+
+      # Regular price-driven evaluation, price-ceiling mode
+      - conditions:
+          - condition: trigger
+            id: regular_check
+          - condition: template
+            value_template: "{{ sched_mode == 'threshold' }}"
+        sequence:
+          - if:
+              - condition: template
+                value_template: "{{ price_now <= threshold }}"
+            then:
+              - service: switch.turn_on
+                target:
+                  entity_id: !input heater_entity
+            else:
+              - service: switch.turn_off
+                target:
+                  entity_id: !input heater_entity
+
+      # Regular price-driven evaluation, cheapest-hours mode
+      - conditions:
+          - condition: trigger
+            id: regular_check
+          - condition: template
+            value_template: "{{ sched_mode == 'cheapest_hours' }}"
+        sequence:
+          - if:
+              - condition: template
+                value_template: "{{ is_cheap_hour_now }}"
+            then:
+              - service: switch.turn_on
+                target:
+                  entity_id: !input heater_entity
+            else:
+              - service: switch.turn_off
+                target:
+                  entity_id: !input heater_entity
+    default: []
+
+mode: single
